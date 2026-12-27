@@ -23,21 +23,61 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build Windows x86 (standalone)
+  resolve:
+    name: Resolve source revision
     runs-on: ubuntu-latest
-    container: ghcr.io/irixxxx/toolchain-win32
+    outputs:
+      repository: ${{ steps.source.outputs.repository }}
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - name: Select a single source commit for both architectures
+        id: source
+        env:
+          SOURCE_REPOSITORY: ${{ (github.event_name == 'schedule' || inputs.source == 'upstream') && 'irixxxx/picodrive' || github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$SOURCE_REPOSITORY" == 'irixxxx/picodrive' ]]; then
+            sha="$(git ls-remote https://github.com/irixxxx/picodrive.git refs/heads/master | cut -f1)"
+          else
+            sha="$GITHUB_SHA"
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "repository=$SOURCE_REPOSITORY" >> "$GITHUB_OUTPUT"
+          echo "commit=$sha" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build Windows ${{ matrix.arch }} (standalone)
+    needs: resolve
+    runs-on: ubuntu-latest
+    # The upstream MXE container includes BOTH static MinGW targets.
+    container: ghcr.io/irixxxx/toolchain-win32@sha256:5171aad2b2d2b3a83b601321fa4239fbeb4d79fd2f770c8f399be22ac39e0db9
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            target: i686-w64-mingw32.static
+            package: PicoDrive-win32.zip
+          - arch: x64
+            target: x86_64-w64-mingw32.static
+            package: PicoDrive-win64.zip
+
     steps:
       - name: Checkout PicoDrive
         uses: actions/checkout@v4
         with:
-          repository: ${{ (github.event_name == 'schedule' || inputs.source == 'upstream') && 'irixxxx/picodrive' || github.repository }}
-          ref: ${{ (github.event_name == 'schedule' || inputs.source == 'upstream') && 'master' || github.sha }}
+          repository: ${{ needs.resolve.outputs.repository }}
+          ref: ${{ needs.resolve.outputs.commit }}
           submodules: recursive
           persist-credentials: false
 
       - name: Build and package
+        env:
+          CROSS_COMPILE: ${{ matrix.target }}-
+          SDL_CONFIG: /usr/lib/mxe/usr/${{ matrix.target }}/bin/sdl-config
+          WINDOWS_ARCH: ${{ matrix.arch }}
+          PACKAGE_NAME: ${{ matrix.package }}
         run: |
           set -eu
           git config --global --add safe.directory "$PWD"
@@ -45,65 +85,86 @@ jobs:
           ver="$(cut -d'"' -f2 platform/common/version.h)"
           repo="$(git remote get-url origin)"
           mkdir -p dist
-          git ls-files --recurse-submodules -z > "$RUNNER_TEMP/picodrive-source-files"
-          tar --null --no-recursion -czf dist/PicoDrive-source.tar.gz -T "$RUNNER_TEMP/picodrive-source-files"
+
+          # Both builds have exactly the same source; archive it once.
+          if [ "$WINDOWS_ARCH" = x64 ]; then
+            git ls-files --recurse-submodules -z > "$RUNNER_TEMP/picodrive-source-files"
+            tar --null --no-recursion -czf dist/PicoDrive-source.tar.gz -T "$RUNNER_TEMP/picodrive-source-files"
+          fi
+
           {
             printf 'Version: %s\n' "$ver"
             printf 'Source repository: %s\n' "$repo"
             printf 'Source commit: %s\n' "$sha"
-            printf 'Platform: Windows x86 (32-bit), standalone\n'
+            printf 'Platform: Windows %s, standalone\n' "$WINDOWS_ARCH"
+            printf 'Toolchain: %s\n' "$CROSS_COMPILE"
             printf 'Build run: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
             printf 'Submodule revisions:\n'
             git submodule status --recursive
-          } > dist/build-info.txt
+          } > build-info.txt
+          cp build-info.txt "dist/build-info-$WINDOWS_ARCH.txt"
+
+          "${CROSS_COMPILE}gcc" -dumpmachine
           ./configure --platform=win32
           make -j"$(getconf _NPROCESSORS_ONLN)"
           test -s .od_data/PicoDrive.exe
           test -s PicoDrive.zip
-          zip -j PicoDrive.zip COPYING dist/build-info.txt
-          mv PicoDrive.zip dist/PicoDrive-win32.zip
+          "${CROSS_COMPILE}objdump" -p .od_data/PicoDrive.exe | grep 'DLL Name:' || true
+          zip -j PicoDrive.zip COPYING build-info.txt
+          mv PicoDrive.zip "dist/$PACKAGE_NAME"
 
       - name: Upload packages
         uses: actions/upload-artifact@v4
         with:
-          name: PicoDrive-Windows-x86
+          name: PicoDrive-Windows-${{ matrix.arch }}
           path: dist/
           if-no-files-found: error
           retention-days: 14
 
   publish:
     name: Validate and publish nightly
-    needs: build
+    needs: [resolve, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - name: Download packages
+      - name: Download both architectures
         uses: actions/download-artifact@v4
         with:
-          name: PicoDrive-Windows-x86
+          pattern: PicoDrive-Windows-*
+          merge-multiple: true
           path: dist
 
-      - name: Verify executable architecture and create checksums
+      - name: Verify executable architectures and create checksums
+        env:
+          SOURCE_SHA: ${{ needs.resolve.outputs.commit }}
         run: |
           python3 - <<'PY'
+          import os
           import struct
           import zipfile
-          with zipfile.ZipFile("dist/PicoDrive-win32.zip") as archive:
-              assert archive.testzip() is None, "Corrupt ZIP"
-              assert "COPYING" in archive.namelist(), "Missing license"
-              exe = archive.read("PicoDrive.exe")
-              assert exe[:2] == b"MZ", "Missing DOS header"
-              pe = struct.unpack_from("<I", exe, 0x3c)[0]
-              assert exe[pe:pe+4] == b"PE\0\0", "Missing PE header"
-              machine = struct.unpack_from("<H", exe, pe+4)[0]
-              assert machine == 0x014c, f"Expected x86, found {machine:#x}"
-              print("Verified Windows x86 PE executable.")
+          sha = os.environ["SOURCE_SHA"]
+          for filename, arch, expected in (
+              ("PicoDrive-win32.zip", "x86", 0x014c),
+              ("PicoDrive-win64.zip", "x64", 0x8664),
+          ):
+              with zipfile.ZipFile("dist/" + filename) as archive:
+                  assert archive.testzip() is None, "Corrupt ZIP"
+                  assert "COPYING" in archive.namelist(), "Missing license"
+                  info = archive.read("build-info.txt").decode()
+                  assert f"Source commit: {sha}" in info, "Wrong source commit"
+                  exe = archive.read("PicoDrive.exe")
+                  assert exe[:2] == b"MZ", "Missing DOS header"
+                  pe = struct.unpack_from("<I", exe, 0x3c)[0]
+                  assert exe[pe:pe+4] == b"PE\0\0", "Missing PE header"
+                  machine = struct.unpack_from("<H", exe, pe+4)[0]
+                  assert machine == expected, f"Expected {arch}, found {machine:#x}"
+                  print(f"Verified Windows {arch} PE executable in {filename}.")
           PY
           tar -tzf dist/PicoDrive-source.tar.gz > /dev/null
           cd dist
-          sha256sum PicoDrive-win32.zip PicoDrive-source.tar.gz > SHA256SUMS.txt
+          sha256sum PicoDrive-win32.zip PicoDrive-win64.zip PicoDrive-source.tar.gz > SHA256SUMS.txt
 
       - name: Publish rolling nightly prerelease
         env:
@@ -113,19 +174,22 @@ jobs:
           {
             echo 'Automated standalone Windows build (not Libretro).'
             echo
-            echo 'Download PicoDrive-win32.zip, extract it, then launch PicoDrive.exe.'
-            echo 'The x86 executable also runs on standard x64 Windows installations.'
+            echo '- PicoDrive-win64.zip: native 64-bit Windows (recommended).'
+            echo '- PicoDrive-win32.zip: 32-bit Windows (also works on standard x64 Windows).'
             echo
+            echo 'Extract the ZIP and launch PicoDrive.exe.'
             echo 'This rolling prerelease is replaced by each successful build.'
-            echo 'The exact source commit is recorded below and in build-info.txt.'
+            echo 'The exact source commit is recorded below and in build-info.txt in each ZIP.'
             echo
             echo '~~~'
-            cat dist/build-info.txt
+            cat dist/build-info-x86.txt
+            echo
+            cat dist/build-info-x64.txt
             echo '~~~'
           } > release-notes.md
           if gh release view nightly --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release upload nightly dist/PicoDrive-win32.zip dist/PicoDrive-source.tar.gz dist/SHA256SUMS.txt dist/build-info.txt --clobber --repo "$GH_REPO"
+            gh release upload nightly dist/PicoDrive-win32.zip dist/PicoDrive-win64.zip dist/PicoDrive-source.tar.gz dist/SHA256SUMS.txt dist/build-info-x86.txt dist/build-info-x64.txt --clobber --repo "$GH_REPO"
             gh release edit nightly --title 'PicoDrive Windows Nightly' --notes-file release-notes.md --prerelease --repo "$GH_REPO"
           else
-            gh release create nightly dist/PicoDrive-win32.zip dist/PicoDrive-source.tar.gz dist/SHA256SUMS.txt dist/build-info.txt --target "$GITHUB_SHA" --title 'PicoDrive Windows Nightly' --notes-file release-notes.md --prerelease --repo "$GH_REPO"
+            gh release create nightly dist/PicoDrive-win32.zip dist/PicoDrive-win64.zip dist/PicoDrive-source.tar.gz dist/SHA256SUMS.txt dist/build-info-x86.txt dist/build-info-x64.txt --target "$GITHUB_SHA" --title 'PicoDrive Windows Nightly' --notes-file release-notes.md --prerelease --repo "$GH_REPO"
           fi
